@@ -1,358 +1,138 @@
 # Monte Carlo Simulation for Stocks
 
-A Python project exploring Monte Carlo simulation for generating possible future stock-price paths.
-
-The project is being built incrementally, starting from a basic stochastic model and gradually moving toward a data-driven quantitative modeling pipeline.
+A Python project that simulates possible future stock-price paths with Monte Carlo methods. It starts from a basic model and grows into a wider quantitative toolset: stochastic volatility, jump diffusion, regression on market factors, option pricing and backtesting.
 
 ## Project Status
 
-**Current stage:** Monte Carlo simulation + historical market data
+**Current stage:** full simulator in `MonCarReg.py` (GBM, Heston, Merton jumps, regression, option pricing, backtesting)
 
-**Planned:** Regression model + automated data pipeline + Alpaca API integration
+**Optional extras:** JAX backend, GPU paths with CuPy, `vectorbt` backtests
 
----
-
-## Overview
-
-The project started with a basic Monte Carlo model where all of the simulation parameters had to be provided manually.
-
-The initial model required:
-
-* Initial stock price
-* Expected return
-* Volatility
-* Number of simulation paths
-* Simulation timeframe
-
-The model then used these parameters to generate multiple possible future stock-price paths.
-
-The second version introduced `yfinance`, allowing historical market data to be retrieved automatically from a stock ticker.
-
-The current workflow is therefore:
-
-```text
-Ticker
-   ↓
-yfinance
-   ↓
-Historical Price Data
-   ↓
-Calculate Return & Volatility
-   ↓
-Monte Carlo Simulation
-   ↓
-Multiple Possible Price Paths
-   ↓
-Visualization
-```
+**Not included yet:** live market feed, Alpaca API integration, portfolio simulation, out-of-sample model evaluation
 
 ---
 
-# Version 1 — Base Monte Carlo Model
+## Files
 
-The first implementation was intentionally simple.
-
-Instead of connecting to a market-data source, the model required the user to manually enter the parameters needed for the simulation.
-
-```text
-Initial Stock Price
-Expected Return
-Volatility
-Number of Paths
-Timeframe
-        ↓
-Monte Carlo Model
-        ↓
-Simulated Stock Paths
-```
-
-This version was built to understand the underlying mathematics and mechanics of the simulation before introducing external data.
+| File | What it does |
+| ---- | ------------ |
+| `MonteCarloSimulation for stock Prices.py` | Version 1. Manual inputs only: price, return, volatility, horizon and path count. |
+| `MonteCarlo with yfinance.py` | Version 2. Downloads history with `yfinance` and derives return and volatility. Simple two-panel plot. |
+| `MonCarReg.py` | Main version. All models, regression, option pricing, charts and CLI options. |
 
 ---
 
-# Version 2 — yFinance Integration
+## Quick Start
 
-The next version removed the need to manually enter the stock's historical price characteristics.
+```bash
+pip install numpy pandas matplotlib yfinance scipy statsmodels
 
-The user provides:
+# Interactive: asks for ticker, model, chart, factors and horizon
+python MonCarReg.py
 
-```python
-ticker = "AAPL"
-period = "5y"
-n_paths = 1000
+# Non-interactive
+python MonCarReg.py --ticker AAPL --years 2 --n_paths 50000 --model heston --chart both
 ```
 
-Historical data is retrieved using `yfinance`, and the simulation parameters are derived from that data.
+Optional packages:
 
-The workflow becomes:
-
-```text
-              User Input
-                  │
-          ┌───────┴───────┐
-          │       │       │
-       Ticker   Period   Paths
-          │
-          ▼
-       yfinance
-          │
-          ▼
-   Historical Prices
-          │
-          ▼
-    Return Analysis
-          │
-     ┌────┴────┐
-     ▼         ▼
-Expected     Volatility
- Return
-     │         │
-     └────┬────┘
-          ▼
-   Monte Carlo Model
-          │
-          ▼
-   Simulated Paths
+```bash
+pip install vectorbt   # moving-average backtest (--backtest)
+pip install jax        # JAX backend and option deltas (--backend jax)
+pip install cupy-cuda  # GPU path generation (--use_gpu)
 ```
+
+### Command-line options
+
+| Option | Default | Meaning |
+| ------ | ------- | ------- |
+| `--ticker` | prompted, `AAPL` when not a terminal | Stock ticker |
+| `--years` | prompted, `1.0` | Simulation horizon in years |
+| `--n_paths` | prompted, `50000` | Number of simulated paths |
+| `--period` | `5y` | History lookback for `yfinance` |
+| `--model` | prompted | `gbm`, `heston` or `jumps` |
+| `--chart` | prompted | `line`, `candlestick` or `both` |
+| `--factors` | prompted, `SPY` | Comma-separated factors for the regression, or `none` |
+| `--backend` | `numpy` | `numpy` or `jax` |
+| `--strike` | current price | Strike for the option estimate |
+| `--risk-free` | `0.05` | Annual risk-free rate |
+| `--dividend` | `0.0` | Annual dividend yield |
+| `--seed` | `42` | Random seed |
+| `--backtest` | off | Run the `vectorbt` moving-average search |
+
+Legacy flags `--use_heston`, `--use_jumps` and `--use_gpu` still work.
 
 ---
 
-# How the Simulation Works
+## Models
 
-The current model uses a stochastic stock-price process based on Geometric Brownian Motion.
+| Model | Volatility | How it is set |
+| ----- | ---------- | ------------- |
+| GBM | constant | Historical daily log-return standard deviation, annualised |
+| Heston | stochastic | `kappa` and `theta` fitted to a rolling 21-day variance proxy with `scipy.optimize.least_squares`; `sigma_v` from fit residuals; `rho` from return and variance correlations |
+| Merton jump diffusion | constant plus jumps | Fixed defaults: `lambda_jumps = 0.75`, `mu_jump = -0.10`, `sigma_jump = 0.25`, with a jump compensator in the drift |
 
-The basic form is:
+The simulation uses the risk-neutral drift `mu_rn = risk_free_rate - dividend_yield`, so the option prices are discounted expectations.
+
+GBM step:
 
 ```text
 S(t+dt) = S(t) × exp((μ - ½σ²)dt + σ√dt Z)
 ```
 
-Where:
+---
 
-| Variable | Meaning                                         |
-| -------- | ----------------------------------------------- |
-| `S`      | Stock price                                     |
-| `μ`      | Expected return                                 |
-| `σ`      | Volatility                                      |
-| `dt`     | Time step                                       |
-| `Z`      | Random draw from a standard normal distribution |
+## What a Run Prints
 
-At every timestep, the model generates a random shock and uses it together with the estimated return and volatility to determine the next simulated price.
+* Model parameters: `S0`, historical `μ`, `σ` and risk-neutral `μ`
+* Historical chart: closing line, OHLC candles or both
+* Time-trend regression of daily log returns, with slope, R² and p-value
+* European call and put estimates, each with a Monte Carlo standard error
+* JAX deltas for call and put, when the JAX backend is used
+* Market-factor regression: daily and annualised alpha, factor betas, HAC p-values and R²
+* `vectorbt` result: best moving-average window and its total return, with `--backtest`
 
-Repeating this process produces many possible future paths.
-
-The simulation therefore does **not** produce one guaranteed future price.
-
-It produces a distribution of possible outcomes under the assumptions of the model.
+Two figures open: the paths (mean, median, 5th-95th percentile band) with a terminal-price histogram, and the regression plots.
 
 ---
 
-# Current Features
+## Regression
 
-* Monte Carlo simulation of stock-price paths
-* Manually parameterized simulation
-* Historical market-data retrieval using `yfinance`
-* Automatic estimation of return and volatility from historical data
-* Configurable number of simulation paths
-* Configurable historical time period
-* Visualization of simulated price paths
-* NumPy-based numerical calculations
+Two separate regressions are reported.
+
+1. **Time trend.** `scipy.stats.linregress` of daily log returns against the trading-day index. This shows if drift is present in the sample.
+2. **Market factors.** `statsmodels` OLS of the asset's daily log returns on the returns of chosen factors (default `SPY`; presets also include `QQQ`, `DIA`, `IWM`, `^GSPC`, `^VIX`, `^TNX`, `GLD`, or custom tickers). Newey-West HAC standard errors are used. The output gives alpha, betas and confidence intervals.
+
+The regression reports statistics. It is not yet fed back into the simulation.
 
 ---
 
-# Current Limitations
+## Current Limitations
 
-This is still an early-stage quantitative modeling project.
-
-The current implementation does **not** yet include:
-
-* Regression-based return forecasting
-* Machine learning
-* Automated data pipelines
-* Real-time market data
-* Alpaca API integration
-* Backtesting
-* Model performance evaluation
-* Feature engineering
-* Portfolio simulation
-* Transaction costs
-* Time-varying volatility models
-* Regime detection
-
-The current simulation also assumes that historical characteristics such as return and volatility provide useful parameters for future simulation. In real markets, these characteristics can change substantially over time.
+* Heston parameters are calibrated from a rolling variance proxy, not from option prices.
+* Jump parameters are fixed constants, not fitted.
+* The simulation assumes that historical return and volatility remain useful forward. In real markets they change.
+* No live feed, no Alpaca integration, no portfolio simulation, no transaction costs.
+* No out-of-sample test of the regression or of the simulated distribution.
+* The factor regression is a report only; the expected return is still the historical or risk-neutral mean.
 
 ---
 
-# Planned Development
+## Planned Development
 
-The project will gradually move from a basic stochastic simulation toward a more complete quantitative pipeline.
-
-## 1. Regression Model
-
-The next major step is to introduce a regression model for estimating future returns.
-
-Instead of relying only on historical average return:
-
-```text
-Historical Data
-      ↓
-Historical Average Return
-      ↓
-Monte Carlo Simulation
-```
-
-the goal is to build:
-
-```text
-Historical Data
-      ↓
-Feature Engineering
-      ↓
-Regression Model
-      ↓
-Expected Return
-      ↓
-Monte Carlo Simulation
-```
-
-Potential features may include:
-
-* Historical returns
-* Rolling returns
-* Rolling volatility
-* Moving averages
-* Momentum
-* Trading volume
-* Market/index returns
-* Other derived features
-
-The regression model will be evaluated separately before being incorporated into the simulation.
+1. Feed the factor regression into the simulation, so expected return comes from the model instead of the sample mean.
+2. Fit jump parameters from the data.
+3. Add a backtest of the simulated distribution against realised prices.
+4. Add an automated data pipeline, then the Alpaca API as the data source.
+5. Add portfolio simulation and transaction costs.
 
 ---
 
-## 2. Alpaca API Integration
+## Tech Stack
 
-The next data-source upgrade is planned to be integration with the Alpaca API.
+**Current:** Python, NumPy, Pandas, Matplotlib, SciPy, statsmodels, yfinance
 
-The objective is to move toward automated market-data acquisition rather than relying entirely on `yfinance`.
-
-Planned architecture:
-
-```text
-              Market Data API
-                     │
-                     ▼
-              Data Ingestion
-                     │
-                     ▼
-              Data Processing
-                     │
-                     ▼
-             Feature Engineering
-                     │
-                     ▼
-               Regression
-                     │
-                     ▼
-             Monte Carlo Model
-                     │
-                     ▼
-                Simulation
-```
-
----
-
-## 3. Data Pipeline
-
-Eventually, the individual components will be connected into a reusable pipeline.
-
-The intended structure is:
-
-```text
-Data Collection
-       ↓
-Data Cleaning
-       ↓
-Feature Engineering
-       ↓
-Model Training
-       ↓
-Return Estimation
-       ↓
-Monte Carlo Simulation
-       ↓
-Result Analysis
-       ↓
-Visualization
-```
-
-This will remove the need to manually run and connect each stage.
-
----
-
-## 4. Backtesting & Evaluation
-
-Once the regression model and pipeline are implemented, the simulation will need to be tested against historical periods.
-
-Planned evaluation includes:
-
-* Out-of-sample testing
-* Backtesting
-* Forecast error analysis
-* Comparison between predicted and realized returns
-* Comparison between simulated distributions and realized prices
-* Sensitivity analysis
-* Different model specifications
-
-The goal is to determine how useful the model actually is rather than assuming that a simulation producing plausible-looking paths is accurate.
-
----
-
-# Project Evolution
-
-The project is intentionally being developed in stages:
-
-```text
-Stage 1
-Manual Monte Carlo Model
-        ↓
-Stage 2
-Historical Data with yfinance
-        ↓
-Stage 3
-Regression Model
-        ↓
-Stage 4
-Alpaca API
-        ↓
-Stage 5
-Automated Data Pipeline
-        ↓
-Stage 6
-Back-testing & Evaluation
-        ↓
-Future Quantitative Models
-```
-
-Each stage builds on the previous one.
-
----
-
-# Tech Stack
-
-### Current
-
-* Python
-* NumPy
-* Pandas
-* Matplotlib
-* yfinance
-
-### Planned
-
-* Scikit-learn
-* Alpaca API
-* Additional quantitative-finance libraries as required
+**Optional:** JAX, CuPy, vectorbt
 
 ---
 
@@ -360,4 +140,4 @@ Each stage builds on the previous one.
 
 This project is for educational and research purposes.
 
-Monte Carlo simulations generate hypothetical future paths based on statistical assumptions and estimated parameters. Simulated paths should not be interpreted as guaranteed predictions of future stock prices or investment returns.
+Monte Carlo simulations give hypothetical paths from statistical assumptions and estimated parameters. Do not read them as guaranteed future prices or returns.
