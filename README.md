@@ -60,6 +60,10 @@ pip install jax        # JAX backend (--backend jax)
 | `--chart` | prompted | `line`, `candlestick` or `both` |
 | `--factors` | prompted, `SPY` | Comma-separated factors for the regression, or `none` |
 | `--backend` | `rust` | `rust`, `numpy` or `jax`. The same seed gives different paths on each backend. |
+| `--volatility` | `garch` | `garch` or `historical`, for the GBM model |
+| `--market` | `SPY` | Index used for beta, for example `^NSEI` for Indian stocks |
+| `--equity-premium` | `0.045` | Assumed annual market return above the risk-free rate |
+| `--validate` | off | Test past forecasts at this horizon against real prices |
 | `--strike` | current price | Strike for the option estimate |
 | `--risk-free` | `0.05` | Annual risk-free rate |
 | `--dividend` | `0.0` | Annual dividend yield |
@@ -74,17 +78,39 @@ Legacy flags `--use_heston`, `--use_jumps` and `--use_gpu` (same as `--backend j
 
 | Model | Volatility | How it is set |
 | ----- | ---------- | ------------- |
-| GBM | constant | Historical daily log-return standard deviation, annualised |
+| GBM | constant | Average volatility a GARCH(1,1) fit expects over the horizon, or the historical standard deviation with `--volatility historical` |
 | Heston | stochastic | `kappa` and `theta` fitted to a rolling 21-day variance proxy with `scipy.optimize.least_squares`; `sigma_v` from fit residuals; `rho` from return and variance correlations |
 | Merton jump diffusion | constant plus jumps | Fitted from history: daily returns beyond an iterated 3-sigma cut count as jumps, the rest set the diffusion volatility. A jump compensator is applied to the drift |
 
-The simulation uses the risk-neutral drift `mu_rn = risk_free_rate - dividend_yield`, so the option prices are discounted expectations.
+One simulation gives two views:
+
+* **Option prices** use the risk-neutral drift `risk_free_rate - dividend_yield`.
+* **The forecast and its chart** use the real-world drift `risk_free_rate - dividend_yield + beta × equity_premium`, with beta taken from the regression on `--market`. Set `--risk-free` and `--equity-premium` to suit the market.
 
 GBM step:
 
 ```text
 S(t+dt) = S(t) × exp((μ - ½σ²)dt + σ√dt Z)
 ```
+
+---
+
+## Does the Forecast Hold Up?
+
+`--validate` stands at past dates, fits the model on the previous five years only, and checks whether the real price later fell inside the 90% range.
+
+Pooled results for 12 large US stocks since 1998 (risk-free 3%, premium 4.5%, windows that do not overlap). The score is the interval score: band width plus a penalty for misses, so lower is better.
+
+| Horizon | Volatility | Forecasts | Inside 90% range, before 2013 / after | Score, before 2013 / after |
+| ------- | ---------- | --------- | ------------------------------------- | -------------------------- |
+| 21 days | historical | 4152 | 91.7% / 90.7% | 0.436 / 0.350 |
+| 21 days | GARCH | 4152 | 91.7% / 90.2% | 0.385 / 0.334 |
+| 252 days | historical | 336 | 91.1% / 89.7% | 2.151 / 1.256 |
+| 252 days | GARCH | 336 | 92.8% / 89.7% | 2.033 / 1.247 |
+
+* At 21 days GARCH's better score is statistically clear in both periods. At one year there are only 28 separate dates, so the evidence is weak.
+* An exponentially weighted volatility was also tried. It scored slightly better than GARCH before 2013, which was the planned selection rule, but worse after, when its 21-day coverage fell to 87%. GARCH was kept for that reason.
+* The stocks are companies that survived to today, which flatters every row.
 
 ---
 
@@ -110,6 +136,8 @@ Results depend only on the seed, not on the number of threads.
 * Time-trend regression of daily log returns, with slope, R² and p-value
 * European call and put estimates, each with a Monte Carlo standard error
 * Call and put deltas
+* Real-world forecast: drift, median and 90% range
+* Walk-forward test of past forecasts, with `--validate`
 * Market-factor regression: daily and annualised alpha, factor betas, HAC p-values and R²
 * `vectorbt` result: best moving-average window and its total return, with `--backtest`
 
@@ -124,7 +152,7 @@ Two separate regressions are reported.
 1. **Time trend.** `scipy.stats.linregress` of daily log returns against the trading-day index. This shows if drift is present in the sample.
 2. **Market factors.** `statsmodels` OLS of the asset's daily log returns on the returns of chosen factors (default `SPY`; presets also include `QQQ`, `DIA`, `IWM`, `^GSPC`, `^VIX`, `^TNX`, `GLD`, or custom tickers). Newey-West HAC standard errors are used. The output gives alpha, betas and confidence intervals.
 
-The regression reports statistics. It is not yet fed back into the simulation.
+The factor regression is a report. The forecast drift uses its own single-factor beta against `--market`.
 
 ---
 
@@ -134,17 +162,16 @@ The regression reports statistics. It is not yet fed back into the simulation.
 * The 3-sigma jump cut is a simple rule. Fat tails or volatility clusters can be counted as jumps.
 * The simulation assumes that historical return and volatility remain useful forward. In real markets they change.
 * No live feed, no Alpaca integration, no portfolio simulation, no transaction costs.
-* No out-of-sample test of the regression or of the simulated distribution.
-* The factor regression is a report only; the expected return is still the historical or risk-neutral mean.
+* The equity premium is an assumption, not an estimate.
+* The moving-average backtest picks its best window on the same data it reports, so its return is flattering.
 
 ---
 
 ## Planned Development
 
-1. Feed the factor regression into the simulation, so expected return comes from the model instead of the sample mean.
-2. Add a backtest of the simulated distribution against realised prices.
-3. Add an automated data pipeline, then the Alpaca API as the data source.
-4. Add portfolio simulation and transaction costs.
+1. Calibrate Heston to option prices.
+2. Add an automated data pipeline, then the Alpaca API as the data source.
+3. Add portfolio simulation and transaction costs.
 
 ---
 

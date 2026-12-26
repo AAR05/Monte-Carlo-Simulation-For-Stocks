@@ -17,7 +17,8 @@ from matplotlib.collections import LineCollection
 from matplotlib.patches import Rectangle
 import yfinance as yf
 from scipy import stats
-from scipy.optimize import least_squares
+from scipy.optimize import least_squares, minimize
+from scipy.signal import lfilter
 from typing import Dict, Tuple, Optional
 
 import mc_engine
@@ -34,6 +35,8 @@ def fetch_stock_data(ticker: str, period: str = "5y") -> pd.DataFrame:
         data = ticker_obj.history(period=period, auto_adjust=True)
         if data.empty:
             raise ValueError(f"No data found for ticker: {ticker}")
+        # Plain dates, so tickers from exchanges in different time zones line up.
+        data.index = data.index.tz_localize(None).normalize()
         logging.info(f"Downloaded {len(data)} trading days for {ticker}")
         return data
     except Exception as e:
@@ -58,8 +61,9 @@ def estimate_parameters(data: pd.DataFrame, trading_days: int = 252,
     log_returns = np.log(prices / prices.shift(1)).dropna()
     if log_returns.empty:
         raise ValueError("No valid daily returns are available")
-    mu_hist = float(log_returns.mean() * trading_days)
     sigma_hist = float(log_returns.std(ddof=1) * np.sqrt(trading_days))
+    # The simulators subtract sigma^2/2 themselves, so add it back to the mean log return.
+    mu_hist = float(log_returns.mean() * trading_days + 0.5 * sigma_hist**2)
     time_index = np.arange(len(log_returns))
     slope, intercept, r_value, p_value, std_err = stats.linregress(time_index, log_returns)
     return {
@@ -73,6 +77,40 @@ def estimate_parameters(data: pd.DataFrame, trading_days: int = 252,
         "reg_p_value": p_value,
         "reg_std_err": std_err,
     }
+def market_beta(data: pd.DataFrame, market: pd.DataFrame) -> float:
+    """Slope of the asset's daily log returns on the market's; 1.0 without enough overlap."""
+    prices = pd.concat([data["Close"], market["Close"]], axis=1, join="inner").dropna()
+    if len(prices) > 60:
+        covariance = np.cov(np.diff(np.log(prices.to_numpy()), axis=0), rowvar=False)
+        return float(covariance[0, 1] / covariance[1, 1])
+    logging.warning("Not enough overlapping market data; assuming a beta of 1")
+    return 1.0
+
+def garch_volatility(returns: np.ndarray, steps: int, trading_days: int = 252) -> float:
+    """Annual volatility expected on average over the next `steps` days, from a GARCH(1,1) fit.
+
+    The long-run variance is fixed at the sample variance, so only the persistence and the
+    weight of the latest return are fitted.
+    """
+    long_run = returns.var()
+    squared = (returns - returns.mean())**2 / long_run
+
+    def variances(parameters: np.ndarray) -> np.ndarray:
+        persistence, share = parameters
+        alpha, beta = persistence * share, persistence * (1.0 - share)
+        # h[t+1] = (1 - persistence) + alpha * squared[t] + beta * h[t], starting at h[0] = 1
+        shocks = (1.0 - persistence) + alpha * squared
+        return np.concatenate([[1.0], lfilter([1.0], [1.0, -beta], shocks, zi=[beta])[0]])
+
+    def negative_log_likelihood(parameters: np.ndarray) -> float:
+        h = variances(parameters)[:-1]
+        return float(np.mean(np.log(h) + squared / h))
+
+    fit = minimize(negative_log_likelihood, x0=[0.97, 0.08], bounds=[(0.0, 0.999), (0.0, 1.0)])
+    persistence, tomorrow = fit.x[0], variances(fit.x)[-1]
+    average = 1.0 + (tomorrow - 1.0) * (1.0 - persistence**steps) / (steps * (1.0 - persistence))
+    return float(np.sqrt(average * long_run * trading_days))
+
 # ──────────────────────────────────────────────────────────────
 # 3. MODEL SIMULATORS (Heston, Jump, GBM)
 # ──────────────────────────────────────────────────────────────
@@ -278,6 +316,38 @@ def simulate_jax(model: str, s0: float, mu: float, sigma: float, years: float,
         jnp.zeros((n_paths, 1)), jnp.cumsum(increments, axis=1)
     ], axis=1))
     return np.asarray(paths)
+
+def calibrate(model: str, data: pd.DataFrame, steps: int, volatility: str = "garch") -> Dict[str, float]:
+    """Fit the parameters `simulate` needs for a model."""
+    if model == "heston":
+        fitted = calibrate_heston(data)
+        del fitted["calibration_cost"]
+        return fitted
+    if model == "jumps":
+        return fit_jumps(data)
+    returns = np.diff(np.log(data["Close"].dropna().to_numpy()))
+    if volatility == "garch":
+        return {"sigma": garch_volatility(returns, steps)}
+    return {"sigma": float(returns.std(ddof=1) * np.sqrt(252))}
+
+def simulate(model: str, backend: str, fitted: Dict[str, float], s0: float, mu: float,
+             years: float, n_paths: int, seed: int) -> np.ndarray:
+    """Run a calibrated model on the chosen backend."""
+    common = {"s0": s0, "mu": mu, "years": years, "n_paths": n_paths, "seed": seed}
+    if backend == "jax":
+        return simulate_jax(model, **common, sigma=fitted.get("sigma", 0.0), trading_days=252,
+                            heston=fitted, jumps=fitted)
+    if model == "heston":
+        engine = mc_engine.simulate_heston if backend == "rust" else simulate_heston
+    elif backend == "rust":
+        engine = mc_engine.simulate_jumps
+    else:
+        engine = simulate_jump_diffusion if model == "jumps" else simulate_paths_gbm
+    return engine(**common, **fitted)
+
+def add_drift(paths: np.ndarray, extra: float, trading_days: int = 252) -> np.ndarray:
+    """Raise the annual drift of simulated paths; exact because drift only scales prices."""
+    return paths * np.exp(extra * np.arange(paths.shape[1]) / trading_days)
 
 # ──────────────────────────────────────────────────────────────
 # 4. VISUALIZATION
@@ -525,9 +595,7 @@ def regress_on_factors(data: pd.DataFrame, factor_tickers: Tuple[str, ...],
     factors = []
     for ticker in factor_tickers:
         try:
-            factor_data = yf.Ticker(ticker).history(period=period, auto_adjust=True)
-            if factor_data.empty:
-                raise ValueError("no history returned")
+            factor_data = fetch_stock_data(ticker, period)
             factor_returns = np.log(factor_data["Close"] / factor_data["Close"].shift(1))
             factor_returns.name = ticker.upper()
             factors.append(factor_returns)
@@ -571,6 +639,27 @@ def regress_on_factors(data: pd.DataFrame, factor_tickers: Tuple[str, ...],
         f"Adjusted R-squared: {result.rsquared_adj:.4f}"
     )
 
+def walk_forward(data: pd.DataFrame, market: pd.DataFrame, model: str, volatility: str,
+                 backend: str, steps: int, risk_free_rate: float, equity_premium: float,
+                 seed: int, n_paths: int = 10000, lookback: int = 1260) -> pd.DataFrame:
+    """Forecast from past dates with only earlier data, then compare with the real price.
+
+    Windows do not overlap. `score` is the 90% interval score as a fraction of the starting
+    price: band width plus a penalty for each miss. Lower is better.
+    """
+    data = data[data.index >= market.index[0]]
+    rows = []
+    for origin in range(lookback, len(data) - steps, steps):
+        history = data.iloc[origin - lookback:origin + 1]
+        s0, actual = float(history["Close"].iloc[-1]), float(data["Close"].iloc[origin + steps])
+        drift = risk_free_rate + equity_premium * market_beta(history, market)
+        fitted = calibrate(model, history, steps, volatility)
+        terminal = simulate(model, backend, fitted, s0, drift, steps / 252, n_paths, seed + origin)[:, -1]
+        low, high = np.percentile(terminal, [5, 95])
+        miss = max(low - actual, actual - high, 0.0)
+        rows.append((history.index[-1], low <= actual <= high, (high - low + 20.0 * miss) / s0))
+    return pd.DataFrame(rows, columns=["date", "inside", "score"])
+
 def backtest_paths(paths: np.ndarray, actual_prices: pd.Series, ticker: str) -> None:
     """Optimize a small moving-average strategy grid with vectorbt, when installed."""
     try:
@@ -610,6 +699,13 @@ def main():
     parser.add_argument("--factors", help="Comma-separated market or macro factor tickers; default: SPY")
     parser.add_argument("--backend", choices=("rust", "numpy", "jax"), default="rust",
                         help="Simulation engine; rust falls back to numpy when it cannot be built")
+    parser.add_argument("--volatility", choices=("garch", "historical"), default="garch",
+                        help="Volatility estimate for the GBM model")
+    parser.add_argument("--market", default="SPY", help="Market index used for beta, e.g. ^NSEI for Indian stocks")
+    parser.add_argument("--equity-premium", type=float, default=0.045,
+                        help="Assumed annual market return above the risk-free rate")
+    parser.add_argument("--validate", action="store_true",
+                        help="Test past forecasts at this horizon against real prices")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument("--backtest", action="store_true", help="Optimize moving-average windows with vectorbt")
     parser.add_argument("--ticker", type=str, help="Stock ticker (prompted when omitted)")
@@ -682,30 +778,20 @@ def main():
     
     logging.info(f"S0: ${params['s0']:.2f} | Historical μ: {params['mu_hist']:.2%} | σ: {params['sigma_hist']:.2%} | Risk-neutral μ: {params['mu_rn']:.2%}")
     
-    # Simulate
-    heston = calibrate_heston(data) if model == "heston" else None
-    jumps = fit_jumps(data) if model == "jumps" else None
-    common = {
-        "s0": params["s0"], "mu": params["mu_rn"], "sigma": params["sigma_hist"],
-        "years": args.years, "n_paths": args.n_paths, "trading_days": 252,
-    }
-    if jumps:
-        common["sigma"] = jumps.pop("sigma")
-        logging.info(f"Fitted jumps: {jumps['lambda_jumps']:.2f}/year, mean {jumps['mu_jump']:.2%}, "
-                     f"std {jumps['sigma_jump']:.2%} | diffusion σ: {common['sigma']:.2%}")
-    if backend == "jax":
-        paths = simulate_jax(model, **common, seed=args.seed, heston=heston, jumps=jumps)
-    elif model == "heston":
-        heston_inputs = {key: value for key, value in common.items() if key != "sigma"}
-        heston_parameters = {key: value for key, value in heston.items() if key != "calibration_cost"}
-        simulate = mc_engine.simulate_heston if backend == "rust" else simulate_heston
-        paths = simulate(**heston_inputs, **heston_parameters, seed=args.seed)
-    elif backend == "rust":
-        paths = mc_engine.simulate_jumps(**common, **(jumps or {}), seed=args.seed)
-    elif model == "jumps":
-        paths = simulate_jump_diffusion(**common, **jumps, seed=args.seed)
-    else:
-        paths = simulate_paths_gbm(**common, seed=args.seed)
+    # One simulation serves both views: risk-neutral paths price options, and the same
+    # paths with the equity premium added forecast the real-world price.
+    steps = round(args.years * 252)
+    fitted = calibrate(model, data, steps, args.volatility)
+    logging.info(f"Fitted {model}: " + ", ".join(f"{name}={value:.4g}" for name, value in fitted.items()))
+    paths = simulate(model, backend, fitted, params["s0"], params["mu_rn"], args.years, args.n_paths, args.seed)
+    beta = market_beta(data, fetch_stock_data(args.market, args.period))
+    premium = beta * args.equity_premium
+    forecast = add_drift(paths, premium)
+    low, median, high = np.percentile(forecast[:, -1], [5, 50, 95])
+    print(f"\nReal-world forecast after {steps} trading days:")
+    print(f"   Drift: {params['mu_rn'] + premium:.2%} a year (risk-free less dividends + "
+          f"{beta:.2f} beta x {args.equity_premium:.2%} equity premium)")
+    print(f"   Median: ${median:.2f} | 90% range: ${low:.2f} to ${high:.2f}")
     
     # Visualize
     strike = args.strike if args.strike is not None else params["s0"]
@@ -718,7 +804,7 @@ def main():
     log_returns = np.log(data["Close"] / data["Close"].shift(1)).dropna()
     plot_historical_prices(data, args.ticker, chart_type)
     plot_regression(log_returns.to_numpy(), params, args.ticker)
-    plot_simulation(paths, args.ticker, f" ({model}, {args.n_paths} paths)")
+    plot_simulation(forecast, args.ticker, f" (real-world {model}, {args.n_paths} paths)")
     if factor_text is not None:
         factor_tickers = () if factor_text.strip().lower() in {"none", "off"} else tuple(
             dict.fromkeys(
@@ -730,6 +816,19 @@ def main():
     regress_on_factors(data, factor_tickers, args.period)
     if args.backtest:
         backtest_paths(paths, data["Close"], args.ticker)
+    
+    if args.validate:
+        result = walk_forward(fetch_stock_data(args.ticker, "max"), fetch_stock_data(args.market, "max"),
+                              model, args.volatility, backend, steps, args.risk_free,
+                              args.equity_premium, args.seed)
+        print(f"\nWalk-forward test ({steps}-day forecasts, each fitted on the previous 5 years):")
+        if result.empty:
+            print("   Not enough history for this horizon")
+        else:
+            error = np.sqrt(0.9 * 0.1 / len(result))
+            print(f"   Inside the 90% range: {result['inside'].mean():.1%} of {len(result)} forecasts "
+                  f"(a correct model gives 90% +/- {2 * error:.1%})")
+            print(f"   Interval score: {result['score'].mean():.4f} (lower is better)")
     
     logging.info("Simulation complete.")
 

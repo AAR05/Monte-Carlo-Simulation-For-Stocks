@@ -89,3 +89,45 @@ def test_fit_jumps_recovers_parameters():
     assert fitted["lambda_jumps"] == pytest.approx(5, rel=0.2)
     total = fitted["sigma"]**2 + fitted["lambda_jumps"] * (fitted["mu_jump"]**2 + fitted["sigma_jump"]**2)
     assert total == pytest.approx(returns.var() * 252, rel=0.05)
+
+
+def frame(log_returns):
+    dates = pd.bdate_range("2000-01-03", periods=len(log_returns) + 1)
+    return pd.DataFrame({"Close": 100 * np.exp(np.concatenate([[0], np.cumsum(log_returns)]))}, index=dates)
+
+
+def test_garch_matches_true_expected_volatility():
+    rng = np.random.default_rng(3)
+    alpha, beta, long_run = 0.10, 0.85, 0.2**2 / 252
+    returns, variance = np.empty(20_000), long_run
+    for i in range(len(returns)):
+        returns[i] = rng.normal(0, np.sqrt(variance))
+        variance = long_run * (1 - alpha - beta) + alpha * returns[i]**2 + beta * variance
+    expected, h = [], variance
+    for _ in range(21):
+        expected.append(h)
+        h = long_run + (alpha + beta) * (h - long_run)
+    assert mc.garch_volatility(returns, 21) == pytest.approx(np.sqrt(np.mean(expected) * 252), rel=0.05)
+
+
+def test_beta_and_added_drift():
+    rng = np.random.default_rng(4)
+    market = rng.normal(0, 0.01, 5000)
+    stock = 1.4 * market + rng.normal(0, 0.01, 5000)
+    assert mc.market_beta(frame(stock), frame(market)) == pytest.approx(1.4, abs=0.05)
+    direct = mc.simulate_paths_gbm(**{**BASE, "mu": 0.11}, sigma=0.3)
+    np.testing.assert_allclose(mc.add_drift(mc.simulate_paths_gbm(**BASE, sigma=0.3), 0.06), direct)
+
+
+def test_walk_forward_coverage_and_no_lookahead():
+    rng = np.random.default_rng(5)
+    data = frame(rng.normal(0.0003, 0.012, 9000))
+    args = ("gbm", "historical", "numpy", 21, 0.03, 0.045, 1)
+    result = mc.walk_forward(data, data, *args, n_paths=1000)
+    assert result["inside"].mean() == pytest.approx(0.9, abs=0.05)
+    # A crash on the last scored day may change only the last forecast's outcome.
+    crashed = data.copy()
+    crashed.iloc[1260 + 21 * len(result)] *= 0.2
+    changed = mc.walk_forward(crashed, crashed, *args, n_paths=1000)
+    pd.testing.assert_frame_equal(changed.iloc[:-1], result.iloc[:-1])
+    assert not changed["inside"].iloc[-1]
