@@ -16,6 +16,8 @@ Simulates where a stock price could go, prices options on it, and checks its own
 
 **Engine:** multithreaded Rust for path simulation and percentile bands, with NumPy as fallback
 
+**Option market:** `--options` measures each model against live option prices and fits Heston to them
+
 **Optional extras:** JAX backend, `vectorbt` backtests
 
 **Not included yet:** live market feed, Alpaca API integration, portfolio simulation, out-of-sample model evaluation
@@ -31,6 +33,7 @@ Simulates where a stock price could go, prices options on it, and checks its own
 | `MonCarReg.py` | Main version. All models, regression, option pricing, charts and CLI options. |
 | `src/lib.rs` | Rust engine: GBM, jumps, Heston and percentile bands. |
 | `mc_engine.py` | Builds the engine on first use and calls it through `ctypes`. |
+| `heston_options.py` | Option quotes, implied volatility, exact Heston prices and the fit to the market. |
 | `test_mc.py` | Tests against closed-form results and NumPy. Run with `pytest`. |
 
 ---
@@ -71,9 +74,10 @@ pip install jax        # JAX backend (--backend jax)
 | `--volatility` | `garch` | `garch` or `historical`, for the GBM model |
 | `--market` | `SPY` | Index used for beta, for example `^NSEI` for Indian stocks |
 | `--equity-premium` | `0.045` | Assumed annual market return above the risk-free rate |
+| `--options` | off | Compare models with market option prices; with `--model heston`, simulate with the fit to them |
 | `--validate` | off | Test past forecasts at this horizon against real prices |
 | `--strike` | current price | Strike for the option estimate |
-| `--risk-free` | `0.05` | Annual risk-free rate |
+| `--risk-free` | 13-week US T-bill yield | Annual risk-free rate. Set it yourself for non-US stocks. |
 | `--dividend` | `0.0` | Annual dividend yield |
 | `--seed` | `42` | Random seed |
 | `--backtest` | off | Run the `vectorbt` moving-average search |
@@ -87,7 +91,7 @@ Legacy flags `--use_heston`, `--use_jumps` and `--use_gpu` (same as `--backend j
 | Model | Volatility | How it is set |
 | ----- | ---------- | ------------- |
 | GBM | constant | Average volatility a GARCH(1,1) fit expects over the horizon, or the historical standard deviation with `--volatility historical` |
-| Heston | stochastic | `kappa` and `theta` fitted to a rolling 21-day variance proxy with `scipy.optimize.least_squares`; `sigma_v` from fit residuals; `rho` from return and variance correlations |
+| Heston | stochastic | `kappa` and `theta` fitted to a rolling 21-day variance proxy with `scipy.optimize.least_squares`; `sigma_v` from fit residuals; `rho` from return and variance correlations. With `--options`, all five parameters are fitted to option prices instead |
 | Merton jump diffusion | constant plus jumps | Fitted from history: daily returns beyond an iterated 3-sigma cut count as jumps, the rest set the diffusion volatility. A jump compensator is applied to the drift |
 
 One simulation gives two views:
@@ -119,6 +123,28 @@ Pooled results for 12 large US stocks since 1998 (risk-free 3%, premium 4.5%, wi
 * At 21 days GARCH's better score is statistically clear in both periods. At one year there are only 28 separate dates, so the evidence is weak.
 * An exponentially weighted volatility was also tried. It scored slightly better than GARCH before 2013, which was the planned selection rule, but worse after, when its 21-day coverage fell to 87%. GARCH was kept for that reason.
 * The stocks are companies that survived to today, which flatters every row.
+
+---
+
+## Does It Match the Option Market?
+
+`--options` turns option quotes into implied volatilities and measures how far each model is from them. Heston is priced with its exact formula, fitted on every other strike, and scored on the strikes left out.
+
+Typical (root-mean-square) gap in volatility points, closing quotes of 24 December 2026:
+
+| Model | AAPL | SPY | JPM | KO |
+| ----- | ---- | --- | --- | -- |
+| Historical volatility | 4.15 | 6.86 | 3.80 | 4.84 |
+| GARCH | 3.78 | 6.77 | 3.96 | 5.38 |
+| Heston, fitted to price history | 5.18 | 6.55 | 4.99 | 6.65 |
+| **Heston, fitted to option prices** | **0.95** | **0.94** | **0.76** | **0.67** |
+
+![Implied volatility by strike for AAPL at four expiries, market quotes against the fitted Heston curve](docs/smile.png)
+
+* This is one day of quotes. The held-out strikes sit between fitted ones, so it shows the model has the right shape, not that it predicts tomorrow's prices.
+* Only the last row has seen option prices. Historical volatility and GARCH estimate how much the stock moves; option prices also include a premium for risk. A gap is not proof of a mispriced option.
+* Uses out-of-the-money quotes from 20 days to 18 months and ignores early exercise.
+* The simulator takes daily steps, so prices far from the current price at very short expiries differ slightly from the exact formula.
 
 ---
 
@@ -166,7 +192,7 @@ The factor regression is a report. The forecast drift uses its own single-factor
 
 ## Current Limitations
 
-* Heston parameters are calibrated from a rolling variance proxy, not from option prices.
+* Without `--options`, Heston is calibrated from a rolling variance proxy, which fits the option market poorly. `--validate` always uses this version, because past option prices are not available.
 * The 3-sigma jump cut is a simple rule. Fat tails or volatility clusters can be counted as jumps.
 * The simulation assumes that historical return and volatility remain useful forward. In real markets they change.
 * No live feed, no Alpaca integration, no portfolio simulation, no transaction costs.
@@ -177,9 +203,8 @@ The factor regression is a report. The forecast drift uses its own single-factor
 
 ## Planned Development
 
-1. Calibrate Heston to option prices.
-2. Add an automated data pipeline, then the Alpaca API as the data source.
-3. Add portfolio simulation and transaction costs.
+1. Add an automated data pipeline, then the Alpaca API as the data source.
+2. Add portfolio simulation and transaction costs.
 
 ---
 

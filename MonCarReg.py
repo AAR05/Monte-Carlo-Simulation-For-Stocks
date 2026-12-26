@@ -21,6 +21,7 @@ from scipy.optimize import least_squares, minimize
 from scipy.signal import lfilter
 from typing import Dict, Tuple, Optional
 
+import heston_options
 import mc_engine
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
@@ -345,6 +346,27 @@ def simulate(model: str, backend: str, fitted: Dict[str, float], s0: float, mu: 
         engine = simulate_jump_diffusion if model == "jumps" else simulate_paths_gbm
     return engine(**common, **fitted)
 
+def compare_with_options(quotes: pd.DataFrame, data: pd.DataFrame, ticker: str) -> Dict[str, float]:
+    """Print how far each volatility model is from the market, and return Heston fitted to it.
+
+    Heston is scored on every other strike after fitting on the rest, then refitted on all.
+    """
+    held_out = quotes.groupby("years").cumcount() % 2 == 1
+    test = quotes[held_out]
+    returns = np.diff(np.log(data["Close"].dropna().to_numpy()))
+    garch = {years: garch_volatility(returns, round(years * 252)) for years in quotes["years"].unique()}
+    models = {
+        "Historical volatility": returns.std(ddof=1) * np.sqrt(252),
+        "GARCH": test["years"].map(garch),
+        "Heston, price history": heston_options.heston_vols(test, calibrate("heston", data, 252)),
+        "Heston, option prices": heston_options.heston_vols(test, heston_options.fit_heston(quotes[~held_out])),
+    }
+    print(f"\n{ticker} option market: {len(quotes)} quotes, {quotes['years'].nunique()} expiries")
+    print(f"   Typical gap to market implied volatility, on {len(test)} strikes kept out of the option fit:")
+    for name, vol in models.items():
+        print(f"   {name + ':':<24}{np.sqrt(np.mean((vol - test['vol'])**2)) * 100:5.2f} points")
+    return heston_options.fit_heston(quotes)
+
 def add_drift(paths: np.ndarray, extra: float, trading_days: int = 252) -> np.ndarray:
     """Raise the annual drift of simulated paths; exact because drift only scales prices."""
     return paths * np.exp(extra * np.arange(paths.shape[1]) / trading_days)
@@ -395,6 +417,23 @@ def plot_simulation(paths: np.ndarray, ticker: str,
     ax2.grid(True, alpha=0.3)
     
     fig.subplots_adjust(left=0.07, right=0.98, bottom=0.16, top=0.92, wspace=0.24)
+    plt.show()
+
+def plot_smiles(quotes: pd.DataFrame, fitted: Dict[str, float], ticker: str) -> None:
+    """Market implied volatility by strike against the fitted Heston curve, for four expiries."""
+    expiries = np.unique(quotes["years"])
+    chosen = np.unique(expiries[np.linspace(0, len(expiries) - 1, 4, dtype=int)])
+    figure, axes = plt.subplots(1, len(chosen), figsize=(16, 4.5), sharey=True, squeeze=False)
+    for axis, years in zip(axes[0], chosen):
+        smile = quotes[quotes["years"] == years].sort_values("strike")
+        axis.scatter(smile["strike"], smile["vol"] * 100, s=14, color="darkorange", label="Market")
+        axis.plot(smile["strike"], heston_options.heston_vols(smile, fitted) * 100, color="navy", label="Heston fit")
+        axis.set_title(f"{ticker}, {round(years * 365)} days")
+        axis.set_xlabel("Strike")
+        axis.grid(True, alpha=0.3)
+    axes[0, 0].set_ylabel("Implied volatility (%)")
+    axes[0, 0].legend(fontsize=8)
+    figure.tight_layout()
     plt.show()
 
 def choose_chart() -> str:
@@ -704,6 +743,8 @@ def main():
     parser.add_argument("--market", default="SPY", help="Market index used for beta, e.g. ^NSEI for Indian stocks")
     parser.add_argument("--equity-premium", type=float, default=0.045,
                         help="Assumed annual market return above the risk-free rate")
+    parser.add_argument("--options", action="store_true",
+                        help="Compare models with market option prices, and fit Heston to them")
     parser.add_argument("--validate", action="store_true",
                         help="Test past forecasts at this horizon against real prices")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
@@ -712,7 +753,8 @@ def main():
     parser.add_argument("--years", type=float, help="Simulation horizon in years")
     parser.add_argument("--n_paths", type=int, help="Number of simulated paths")
     parser.add_argument("--period", type=str, default="5y", help="Historical data lookback")
-    parser.add_argument("--risk-free", type=float, default=0.05, help="Annual risk-free rate")
+    parser.add_argument("--risk-free", type=float,
+                        help="Annual risk-free rate; default: the current 13-week US Treasury bill yield")
     parser.add_argument("--dividend", type=float, default=0.0, help="Annual dividend yield")
     parser.add_argument("--use_heston", action="store_true", help="Use Heston stochastic volatility")
     parser.add_argument("--use_jumps", action="store_true", help="Use Merton jump diffusion")
@@ -774,6 +816,9 @@ def main():
     
     # Fetch & estimate
     data = fetch_stock_data(args.ticker, args.period)
+    if args.risk_free is None:
+        args.risk_free = float(fetch_stock_data("^IRX", "5d")["Close"].iloc[-1]) / 100
+        logging.info(f"Risk-free rate: {args.risk_free:.2%} (13-week US Treasury bill)")
     params = estimate_parameters(data, 252, args.risk_free, args.dividend)
     
     logging.info(f"S0: ${params['s0']:.2f} | Historical μ: {params['mu_hist']:.2%} | σ: {params['sigma_hist']:.2%} | Risk-neutral μ: {params['mu_rn']:.2%}")
@@ -781,7 +826,13 @@ def main():
     # One simulation serves both views: risk-neutral paths price options, and the same
     # paths with the equity premium added forecast the real-world price.
     steps = round(args.years * 252)
-    fitted = calibrate(model, data, steps, args.volatility)
+    if args.options:
+        quotes = heston_options.fetch_quotes(args.ticker, params["s0"], data.index[-1], args.risk_free)
+        option_fit = compare_with_options(quotes, data, args.ticker)
+    if args.options and model == "heston":
+        fitted = option_fit
+    else:
+        fitted = calibrate(model, data, steps, args.volatility)
     logging.info(f"Fitted {model}: " + ", ".join(f"{name}={value:.4g}" for name, value in fitted.items()))
     paths = simulate(model, backend, fitted, params["s0"], params["mu_rn"], args.years, args.n_paths, args.seed)
     beta = market_beta(data, fetch_stock_data(args.market, args.period))
@@ -804,6 +855,8 @@ def main():
     log_returns = np.log(data["Close"] / data["Close"].shift(1)).dropna()
     plot_historical_prices(data, args.ticker, chart_type)
     plot_regression(log_returns.to_numpy(), params, args.ticker)
+    if args.options:
+        plot_smiles(quotes, option_fit, args.ticker)
     plot_simulation(forecast, args.ticker, f" (real-world {model}, {args.n_paths} paths)")
     if factor_text is not None:
         factor_tickers = () if factor_text.strip().lower() in {"none", "off"} else tuple(

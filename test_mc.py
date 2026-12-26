@@ -3,6 +3,7 @@ import pandas as pd
 import pytest
 from scipy.stats import kstest, norm
 
+import heston_options
 import mc_engine
 import MonCarReg as mc
 
@@ -131,3 +132,36 @@ def test_walk_forward_coverage_and_no_lookahead():
     changed = mc.walk_forward(crashed, crashed, *args, n_paths=1000)
     pd.testing.assert_frame_equal(changed.iloc[:-1], result.iloc[:-1])
     assert not changed["inside"].iloc[-1]
+
+
+TRUE_HESTON = dict(v0=0.05, kappa=3.0, theta=0.08, sigma_v=0.9, rho=-0.6)
+
+
+def test_exact_heston_price():
+    m = np.array([0.8, 0.9, 1.0, 1.1, 1.2])
+    # With almost no volatility of variance, Heston is Black-Scholes.
+    calm = heston_options.heston_call(m, 0.5, v0=0.04, kappa=2.0, theta=0.04, sigma_v=1e-3, rho=0.0)
+    np.testing.assert_allclose(calm, heston_options.black_call(m, 0.5, 0.2), atol=1e-5)
+    np.testing.assert_allclose(heston_options.implied_vol(calm, m, np.full(5, 0.5)), 0.2, atol=1e-3)
+    terminal = mc.simulate_heston(1.0, **TRUE_HESTON, mu=0.0, years=1.0, n_paths=100_000, seed=3)[:, -1]
+    payoffs = np.maximum(terminal[:, None] - m, 0.0)
+    error = payoffs.std(axis=0) / np.sqrt(len(terminal))
+    exact = heston_options.heston_call(m, 1.0, **TRUE_HESTON)
+    assert np.all(np.abs(payoffs.mean(axis=0) - exact) < 4 * error + 3e-4)  # plus daily-step bias
+
+
+def test_fit_recovers_heston_from_raw_quotes():
+    spot, rate, dividend, chains = 200.0, 0.04, 0.02, []
+    for years in (0.1, 0.25, 0.5, 1.0):
+        strikes = np.arange(140.0, 281.0, 5.0)
+        forward, discount = spot * np.exp((rate - dividend) * years), np.exp(-rate * years)
+        call = discount * forward * heston_options.heston_call(strikes / forward, years, **TRUE_HESTON)
+        put = call - discount * (forward - strikes)
+        chains.append(pd.DataFrame({"strike": strikes, "years": years, "bid_call": call * 0.99, "ask_call": call * 1.01,
+                                    "bid_put": put * 0.99, "ask_put": put * 1.01}))
+    chains[0].loc[3, ["bid_put", "ask_put"]] = [0.0, 9.0]  # a one-sided quote must be ignored
+    quotes = heston_options.prepare_quotes(chains, spot, rate)
+    assert not ((quotes["years"] == 0.1) & (quotes["strike"] == 155.0)).any()
+    fitted = heston_options.fit_heston(quotes)
+    for name, value in TRUE_HESTON.items():
+        assert fitted[name] == pytest.approx(value, rel=0.05), name
