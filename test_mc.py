@@ -1,0 +1,91 @@
+import numpy as np
+import pandas as pd
+import pytest
+from scipy.stats import kstest, norm
+
+import mc_engine
+import MonCarReg as mc
+
+BASE = dict(s0=100.0, mu=0.05, years=1.0, n_paths=50_000, seed=7)
+JUMPS = dict(sigma=0.2, lambda_jumps=5.0, mu_jump=-0.03, sigma_jump=0.05)
+HESTON = dict(v0=0.09, kappa=1.0, theta=0.06, sigma_v=0.8, rho=-0.7)  # variance often hits zero
+
+needs_rust = pytest.mark.skipif(mc_engine.load() is None, reason="cargo not available")
+CASES = [
+    pytest.param(mc_engine.simulate_jumps, dict(sigma=0.3), id="rust-gbm", marks=needs_rust),
+    pytest.param(mc_engine.simulate_jumps, JUMPS, id="rust-jumps", marks=needs_rust),
+    pytest.param(mc_engine.simulate_heston, HESTON, id="rust-heston", marks=needs_rust),
+    pytest.param(mc.simulate_paths_gbm, dict(sigma=0.3), id="numpy-gbm"),
+    pytest.param(mc.simulate_jump_diffusion, JUMPS, id="numpy-jumps"),
+    pytest.param(mc.simulate_heston, HESTON, id="numpy-heston"),
+]
+
+
+def expected_log_variance(params):
+    """Exact Var[log S_T] over one year for jumps/GBM; None for Heston."""
+    if "v0" in params:
+        return None
+    jump = params.get("lambda_jumps", 0) * (params.get("mu_jump", 0)**2 + params.get("sigma_jump", 0)**2)
+    return params["sigma"]**2 + jump
+
+
+@pytest.mark.parametrize("simulate, params", CASES)
+def test_terminal_distribution(simulate, params):
+    paths = simulate(**BASE, **params)
+    assert paths.shape == (50_000, 253) and np.all(paths[:, 0] == 100.0)
+    terminal = paths[:, -1]
+    error = terminal.std() / np.sqrt(len(terminal))
+    assert abs(terminal.mean() - 100 * np.exp(0.05)) < 4 * error
+    variance = expected_log_variance(params)
+    if variance:
+        assert np.log(terminal / 100).var() == pytest.approx(variance, rel=0.03)
+    np.testing.assert_array_equal(paths, simulate(**BASE, **params))
+
+
+@needs_rust
+def test_rust_normals_and_streams():
+    increments = np.diff(np.log(mc_engine.simulate_jumps(**BASE, sigma=0.3)), axis=1)
+    z = (increments - (0.05 - 0.045) / 252) / (0.3 / np.sqrt(252))
+    assert kstest(z[:4000].ravel(), "norm").pvalue > 1e-4
+    assert (np.abs(z) > 3.442619855899).mean() == pytest.approx(2 * norm.sf(3.442619855899), rel=0.03)
+    # Neighbouring steps, paths and seeds must be uncorrelated.
+    other = np.diff(np.log(mc_engine.simulate_jumps(**{**BASE, "seed": 8}, sigma=0.3)), axis=1)
+    for a, b in ((z[:, 1:], z[:, :-1]), (z[1:], z[:-1]), (z, other)):
+        assert abs(np.corrcoef(a.ravel(), b.ravel())[0, 1]) < 5 / np.sqrt(a.size)
+
+
+@needs_rust
+def test_heston_engines_agree():
+    prices = [mc.price_european_options(f(**BASE, **HESTON), 100, 0.05, 1.0)
+              for f in (mc_engine.simulate_heston, mc.simulate_heston)]
+    error = np.hypot(prices[0]["call_standard_error"], prices[1]["call_standard_error"])
+    assert abs(prices[0]["call"] - prices[1]["call"]) < 4 * error
+
+
+def test_option_price_and_delta_match_black_scholes():
+    option = mc.price_european_options(mc.simulate_paths_gbm(**BASE, sigma=0.3), 110, 0.05, 1.0)
+    d1 = (np.log(100 / 110) + 0.05 + 0.045) / 0.3
+    call = 100 * norm.cdf(d1) - 110 * np.exp(-0.05) * norm.cdf(d1 - 0.3)
+    assert abs(option["call"] - call) < 4 * option["call_standard_error"]
+    assert option["call_delta"] == pytest.approx(norm.cdf(d1), abs=0.01)
+    assert option["put_delta"] == pytest.approx(norm.cdf(d1) - 1, abs=0.01)
+
+
+@needs_rust
+@pytest.mark.parametrize("n_paths", [2, 3, 21, 5000])
+def test_bands_match_numpy(n_paths):
+    paths = np.random.default_rng(0).lognormal(size=(n_paths, 19))
+    expected = np.vstack([paths.mean(axis=0), np.percentile(paths, [5, 50, 95], axis=0)])
+    np.testing.assert_allclose(mc_engine.path_bands(paths), expected, rtol=1e-12)
+
+
+def test_fit_jumps_recovers_parameters():
+    rng = np.random.default_rng(1)
+    returns = rng.normal(0, 0.2 / np.sqrt(252), 50_000)
+    jump_days = rng.random(50_000) < 5 / 252
+    returns[jump_days] += rng.normal(-0.10, 0.03, jump_days.sum())
+    fitted = mc.fit_jumps(pd.DataFrame({"Close": 100 * np.exp(np.cumsum(returns))}))
+    assert fitted["sigma"] == pytest.approx(0.2, rel=0.03)
+    assert fitted["lambda_jumps"] == pytest.approx(5, rel=0.2)
+    total = fitted["sigma"]**2 + fitted["lambda_jumps"] * (fitted["mu_jump"]**2 + fitted["sigma_jump"]**2)
+    assert total == pytest.approx(returns.var() * 252, rel=0.05)

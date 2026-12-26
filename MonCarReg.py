@@ -4,8 +4,8 @@ Monte Carlo Stock Price Simulator with Advanced Features
 - Empirical Volatility Bands
 - Merton Jump Diffusion
 - Backtesting Integration (vectorbt)
-- GPU Acceleration (Cupy)
-Dependencies: numpy, pandas, matplotlib, yfinance, scipy, vectorbt, cupy (optional)
+- Multithreaded Rust engine (src/lib.rs), with NumPy and JAX backends
+Dependencies: numpy, pandas, matplotlib, yfinance, scipy, statsmodels; optional: cargo, jax, vectorbt
 """
 import argparse
 import logging
@@ -19,6 +19,8 @@ import yfinance as yf
 from scipy import stats
 from scipy.optimize import least_squares
 from typing import Dict, Tuple, Optional
+
+import mc_engine
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
@@ -78,7 +80,7 @@ def simulate_paths_gbm(s0: float, mu: float, sigma: float, years: float,
                        n_paths: int, trading_days: int = 252,
                        seed: Optional[int] = None) -> np.ndarray:
     """Simulate geometric Brownian motion, including the initial price."""
-    steps = max(1, int(years * trading_days))
+    steps = max(1, round(years * trading_days))
     dt = 1.0 / trading_days
     rng = np.random.default_rng(seed)
     increments = (mu - 0.5 * sigma**2) * dt + sigma * np.sqrt(dt) * rng.normal(
@@ -124,6 +126,29 @@ def calibrate_heston(data: pd.DataFrame, trading_days: int = 252) -> Dict[str, f
         "calibration_cost": float(fit.cost),
     }
 
+def fit_jumps(data: pd.DataFrame, trading_days: int = 252) -> Dict[str, float]:
+    """Split daily returns into diffusion and jumps with an iterated 3-sigma cut."""
+    returns = np.log(data["Close"] / data["Close"].shift(1)).dropna().to_numpy()
+    normal = np.ones(len(returns), dtype=bool)
+    for _ in range(20):
+        center, spread = returns[normal].mean(), returns[normal].std(ddof=1)
+        updated = np.abs(returns - center) <= 3.0 * spread
+        if np.array_equal(updated, normal):
+            break
+        normal = updated
+    daily_variance = float(returns[normal].var(ddof=1))
+    jumps = returns[~normal]
+    fitted = {"sigma": float(np.sqrt(daily_variance * trading_days)),
+              "lambda_jumps": 0.0, "mu_jump": 0.0, "sigma_jump": 0.0}
+    if len(jumps) >= 2:
+        fitted.update(
+            lambda_jumps=len(jumps) * trading_days / len(returns),
+            mu_jump=float(jumps.mean()),
+            # A jump day also carries ordinary diffusion, so take that part out.
+            sigma_jump=float(np.sqrt(max(jumps.var(ddof=1) - daily_variance, 0.0))),
+        )
+    return fitted
+
 def choose_model() -> str:
     """Show supported simulation models and collect an interactive selection."""
     choices = {"1": "gbm", "2": "heston", "3": "jumps"}
@@ -144,7 +169,7 @@ def simulate_heston(s0: float, v0: float, kappa: float, theta: float,
                     years: float, n_paths: int, trading_days: int = 252,
                     seed: Optional[int] = None) -> np.ndarray:
     """Simulate Heston paths using full-truncation Euler variance steps."""
-    steps = max(1, int(years * trading_days))
+    steps = max(1, round(years * trading_days))
     dt = 1.0 / trading_days
     rho = float(np.clip(rho, -0.999, 0.999))
     rng = np.random.default_rng(seed)
@@ -157,10 +182,9 @@ def simulate_heston(s0: float, v0: float, kappa: float, theta: float,
         z_independent = rng.normal(size=n_paths)
         z_variance = rho * z_price + np.sqrt(1.0 - rho**2) * z_independent
         positive_variance = np.maximum(variance, 0.0)
-        variance = np.maximum(
+        variance = (
             variance + kappa * (theta - positive_variance) * dt
-            + sigma_v * np.sqrt(positive_variance * dt) * z_variance,
-            0.0,
+            + sigma_v * np.sqrt(positive_variance * dt) * z_variance
         )
         prices *= np.exp(
             (mu - 0.5 * positive_variance) * dt
@@ -176,7 +200,7 @@ def simulate_jump_diffusion(s0: float, mu: float, sigma: float,
     """
     Simulate stock prices using the Merton Jump Diffusion model.
     """
-    t_steps = max(1, int(years * trading_days))
+    t_steps = max(1, round(years * trading_days))
     dt = 1.0 / trading_days
     rng = np.random.default_rng(seed)
     jumps_per_step = rng.poisson(lambda_jumps * dt, size=(n_paths, t_steps))
@@ -201,7 +225,7 @@ def simulate_jax(model: str, s0: float, mu: float, sigma: float, years: float,
     except ImportError as exc:
         raise RuntimeError("JAX backend requested, but jax is not installed") from exc
 
-    steps = max(1, int(years * trading_days))
+    steps = max(1, round(years * trading_days))
     dt = 1.0 / trading_days
     key = jax.random.PRNGKey(seed)
     if model == "heston":
@@ -216,10 +240,9 @@ def simulate_jax(model: str, s0: float, mu: float, sigma: float, years: float,
                 z_price = shock[:, 0]
                 z_variance = rho * z_price + jnp.sqrt(1.0 - rho**2) * shock[:, 1]
                 positive_variance = jnp.maximum(variance, 0.0)
-                next_variance = jnp.maximum(
+                next_variance = (
                     variance + parameters["kappa"] * (parameters["theta"] - positive_variance) * dt
-                    + parameters["sigma_v"] * jnp.sqrt(positive_variance * dt) * z_variance,
-                    0.0,
+                    + parameters["sigma_v"] * jnp.sqrt(positive_variance * dt) * z_variance
                 )
                 next_prices = prices * jnp.exp(
                     (mu - 0.5 * positive_variance) * dt
@@ -277,9 +300,7 @@ def plot_simulation(paths: np.ndarray, ticker: str,
         label=f"{display_count} sampled paths",
     ))
     ax1.autoscale_view()
-    mean_path = np.mean(paths, axis=0)
-    median_path = np.median(paths, axis=0)
-    lower_band, upper_band = np.percentile(paths, [5, 95], axis=0)
+    mean_path, lower_band, median_path, upper_band = mc_engine.path_bands(paths)
     ax1.plot(x, mean_path, color="navy", lw=2, label="Mean (all paths)")
     ax1.plot(x, median_path, color="darkorange", lw=1.8, linestyle="--",
              label="Median (all paths)")
@@ -465,9 +486,9 @@ def plot_regression(log_returns: np.ndarray, params: Dict, ticker: str) -> None:
     print(f"   p-value:         {params['reg_p_value']:.2e}")
     
     if params["reg_p_value"] < 0.05:
-        print("   → Statistically significant trend detected")
+        print("   -> Statistically significant trend detected")
     else:
-        print("   → No significant trend (consistent with mean-reverting GBM)")
+        print("   -> No significant trend (consistent with GBM's constant drift)")
     
     plt.tight_layout()
     plt.show()
@@ -479,6 +500,7 @@ def price_european_options(paths: np.ndarray, strike: float, risk_free_rate: flo
                            years: float) -> Dict[str, float]:
     """Estimate discounted European call and put values from risk-neutral paths."""
     terminal = paths[:, -1]
+    growth = terminal / paths[:, 0]
     discount = np.exp(-risk_free_rate * years)
     call_payoff = np.maximum(terminal - strike, 0.0)
     put_payoff = np.maximum(strike - terminal, 0.0)
@@ -489,24 +511,10 @@ def price_european_options(paths: np.ndarray, strike: float, risk_free_rate: flo
         "put": put,
         "call_standard_error": discount * float(call_payoff.std(ddof=1) / np.sqrt(len(terminal))),
         "put_standard_error": discount * float(put_payoff.std(ddof=1) / np.sqrt(len(terminal))),
+        # Pathwise deltas: the terminal price is proportional to spot in every model here.
+        "call_delta": discount * float(np.mean(growth * (terminal > strike))),
+        "put_delta": -discount * float(np.mean(growth * (terminal < strike))),
     }
-
-def jax_option_deltas(paths: np.ndarray, strike: float, risk_free_rate: float,
-                     years: float) -> Dict[str, float]:
-    """Differentiate discounted Monte Carlo call/put values with respect to spot."""
-    import jax
-    import jax.numpy as jnp
-
-    initial_price = float(paths[0, 0])
-    terminal_ratios = jnp.asarray(paths[:, -1] / initial_price)
-    discount = jnp.exp(-risk_free_rate * years)
-    call_delta = jax.grad(
-        lambda spot: discount * jnp.mean(jnp.maximum(spot * terminal_ratios - strike, 0.0))
-    )(initial_price)
-    put_delta = jax.grad(
-        lambda spot: discount * jnp.mean(jnp.maximum(strike - spot * terminal_ratios, 0.0))
-    )(initial_price)
-    return {"call_delta": float(call_delta), "put_delta": float(put_delta)}
 
 def regress_on_factors(data: pd.DataFrame, factor_tickers: Tuple[str, ...],
                        period: str) -> None:
@@ -590,39 +598,7 @@ def backtest_paths(paths: np.ndarray, actual_prices: pd.Series, ticker: str) -> 
     print(f"   Best window: {best_window} days | total return: {best_return:.2%}")
 
 # ──────────────────────────────────────────────────────────────
-# 6. GPU ACCELERATION (Cupy)
-# ──────────────────────────────────────────────────────────────
-def simulate_paths_gbm_gpu(s0: float, mu: float, sigma: float, 
-                          years: float, n_paths: int,
-                          trading_days: int = 252) -> np.ndarray:
-    """
-    GPU-accelerated GBM simulation using Cupy.
-    """
-    try:
-        import cupy as cp
-    except ImportError:
-        logging.warning("Cupy not installed. Install with: pip install cupy-cuda")
-        return None
-    
-    t_steps = int(years * trading_days)
-    dt = 1.0 / trading_days
-    
-    drift = (mu - 0.5 * sigma**2) * dt
-    vol = sigma * np.sqrt(dt)
-    
-    rng = cp.random.default_rng()
-    shocks = rng.normal(size=(n_paths, t_steps))
-    
-    increments = drift + vol * shocks
-    paths = s0 * cp.exp(np.concatenate([
-        cp.zeros((n_paths, 1)),
-        cp.cumsum(increments, axis=1)
-    ], axis=1))
-    
-    return paths.get()
-
-# ──────────────────────────────────────────────────────────────
-# 7. MAIN PIPELINE
+# 6. MAIN PIPELINE
 # ──────────────────────────────────────────────────────────────
 def main():
     parser = argparse.ArgumentParser(description="Monte Carlo Stock Price Simulator with Advanced Features")
@@ -632,8 +608,8 @@ def main():
                         help="Historical chart style; omit to choose interactively")
     parser.add_argument("--strike", type=float, help="Option strike; defaults to current price")
     parser.add_argument("--factors", help="Comma-separated market or macro factor tickers; default: SPY")
-    parser.add_argument("--backend", choices=("numpy", "jax"), default="numpy",
-                        help="Use JAX on its available device when selected")
+    parser.add_argument("--backend", choices=("rust", "numpy", "jax"), default="rust",
+                        help="Simulation engine; rust falls back to numpy when it cannot be built")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument("--backtest", action="store_true", help="Optimize moving-average windows with vectorbt")
     parser.add_argument("--ticker", type=str, help="Stock ticker (prompted when omitted)")
@@ -644,7 +620,7 @@ def main():
     parser.add_argument("--dividend", type=float, default=0.0, help="Annual dividend yield")
     parser.add_argument("--use_heston", action="store_true", help="Use Heston stochastic volatility")
     parser.add_argument("--use_jumps", action="store_true", help="Use Merton jump diffusion")
-    parser.add_argument("--use_gpu", action="store_true", help="Use GPU acceleration")
+    parser.add_argument("--use_gpu", action="store_true", help="Same as --backend jax")
     args = parser.parse_args()
     if not args.ticker:
         if sys.stdin.isatty():
@@ -669,6 +645,8 @@ def main():
     logging.info(f"Running Monte Carlo simulation for {args.ticker}")
     if args.years <= 0 or args.n_paths < 2:
         parser.error("--years must be positive and --n_paths must be at least 2")
+    # Discount over the whole number of trading days that is simulated.
+    args.years = max(1, round(args.years * 252)) / 252
     legacy_model = "heston" if args.use_heston else "jumps" if args.use_jumps else None
     if args.use_heston and args.use_jumps:
         parser.error("--use_heston and --use_jumps cannot both be selected")
@@ -682,6 +660,8 @@ def main():
             model = "gbm"
             logging.info("No interactive input available; defaulting model to GBM")
     backend = "jax" if args.use_gpu else args.backend
+    if backend == "rust" and mc_engine.load() is None:
+        backend = "numpy"
     chart_type = args.chart
     if chart_type is None:
         if sys.stdin.isatty():
@@ -704,17 +684,24 @@ def main():
     
     # Simulate
     heston = calibrate_heston(data) if model == "heston" else None
-    jumps = {"lambda_jumps": 0.75, "mu_jump": -0.10, "sigma_jump": 0.25}
+    jumps = fit_jumps(data) if model == "jumps" else None
     common = {
         "s0": params["s0"], "mu": params["mu_rn"], "sigma": params["sigma_hist"],
         "years": args.years, "n_paths": args.n_paths, "trading_days": 252,
     }
+    if jumps:
+        common["sigma"] = jumps.pop("sigma")
+        logging.info(f"Fitted jumps: {jumps['lambda_jumps']:.2f}/year, mean {jumps['mu_jump']:.2%}, "
+                     f"std {jumps['sigma_jump']:.2%} | diffusion σ: {common['sigma']:.2%}")
     if backend == "jax":
         paths = simulate_jax(model, **common, seed=args.seed, heston=heston, jumps=jumps)
     elif model == "heston":
         heston_inputs = {key: value for key, value in common.items() if key != "sigma"}
         heston_parameters = {key: value for key, value in heston.items() if key != "calibration_cost"}
-        paths = simulate_heston(**heston_inputs, **heston_parameters, seed=args.seed)
+        simulate = mc_engine.simulate_heston if backend == "rust" else simulate_heston
+        paths = simulate(**heston_inputs, **heston_parameters, seed=args.seed)
+    elif backend == "rust":
+        paths = mc_engine.simulate_jumps(**common, **(jumps or {}), seed=args.seed)
     elif model == "jumps":
         paths = simulate_jump_diffusion(**common, **jumps, seed=args.seed)
     else:
@@ -726,9 +713,7 @@ def main():
     print(f"\nRisk-neutral European option estimates (strike ${strike:.2f}):")
     print(f"   Call: ${option_values['call']:.4f} +/- ${option_values['call_standard_error']:.4f} MC standard error")
     print(f"   Put:  ${option_values['put']:.4f} +/- ${option_values['put_standard_error']:.4f} MC standard error")
-    if backend == "jax":
-        deltas = jax_option_deltas(paths, strike, args.risk_free, args.years)
-        print(f"   JAX deltas: call {deltas['call_delta']:.4f} | put {deltas['put_delta']:.4f}")
+    print(f"   Deltas: call {option_values['call_delta']:.4f} | put {option_values['put_delta']:.4f}")
 
     log_returns = np.log(data["Close"] / data["Close"].shift(1)).dropna()
     plot_historical_prices(data, args.ticker, chart_type)
