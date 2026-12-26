@@ -34,6 +34,7 @@ Simulates where a stock price could go, prices options on it, and checks its own
 | `src/lib.rs` | Rust engine: GBM, jumps, Heston and percentile bands. |
 | `mc_engine.py` | Builds the engine on first use and calls it through `ctypes`. |
 | `heston_options.py` | Option quotes, implied volatility, exact Heston prices and the fit to the market. |
+| `option_history.py` | Tests option fits on later days, using past option trades from Alpaca. |
 | `test_mc.py` | Tests against closed-form results and NumPy. Run with `pytest`. |
 
 ---
@@ -141,10 +142,28 @@ Typical (root-mean-square) gap in volatility points, closing quotes of 24 Decemb
 
 ![Implied volatility by strike for AAPL at four expiries, market quotes against the fitted Heston curve](docs/smile.png)
 
-* This is one day of quotes. The held-out strikes sit between fitted ones, so it shows the model has the right shape, not that it predicts tomorrow's prices.
+* This is one day of quotes. The held-out strikes sit between fitted ones, so it shows the model has the right shape. The next section tests later days.
 * Only the last row has seen option prices. Historical volatility and GARCH estimate how much the stock moves; option prices also include a premium for risk. A gap is not proof of a mispriced option.
 * Uses out-of-the-money quotes from 20 days to 18 months and ignores early exercise.
 * The simulator takes daily steps, so prices far from the current price at very short expiries differ slightly from the exact formula.
+
+### Does the fit last?
+
+`python option_history.py --ticker AAPL` fits each method to one past day of option prices, freezes it, and scores it 1, 5 and 20 trading days later. It repeats this about every 20 trading days from February 2024. Average gap in volatility points, run on 26 December 2026:
+
+| Method | AAPL 1 / 5 / 20 days | SPY 1 / 5 / 20 days | JPM 1 / 5 / 20 days |
+| ------ | -------------------- | ------------------- | ------------------- |
+| Historical volatility | 5.82 / 5.92 / 5.79 | 7.22 / 7.43 / 7.19 | 6.37 / 6.69 / 6.36 |
+| GARCH | 5.71 / 5.92 / 5.88 | 7.55 / 7.86 / 7.82 | 5.56 / 6.37 / 6.23 |
+| Average implied volatility | 3.92 / 4.34 / 4.51 | 6.55 / 6.81 / 6.78 | 4.30 / 4.97 / 5.35 |
+| Implied volatility curve | 0.97 / 1.82 / 2.52 | 1.01 / 1.69 / 2.00 | 1.24 / 2.07 / 3.37 |
+| Heston, option prices | 1.04 / 1.85 / 2.28 | 0.89 / 1.55 / 1.93 | 1.23 / 1.92 / 2.75 |
+
+* The Heston fit lasts far better than the methods that ignore option prices, but its error roughly doubles within 20 trading days, so refit often.
+* The implied volatility curve is a five-number regression with no model behind it. Heston is about level with it: slightly worse on AAPL after 1 day, slightly better on SPY after 1 and 5 days and on JPM after 20. The other gaps are within the noise.
+* It scores option pricing given the stock price on the later day. It does not predict the stock.
+* Based on 36 start dates for AAPL and SPY and 29 for JPM, using monthly expiries and trades from the last hour of the day. KO trades too few options to test. A stock that has split since February 2024 may lose its earlier dates.
+* Needs a free [Alpaca](https://alpaca.markets) account, with `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY` set as environment variables. A run takes about 4 minutes.
 
 ---
 
@@ -192,7 +211,7 @@ The factor regression is a report. The forecast drift uses its own single-factor
 
 ## Current Limitations
 
-* Without `--options`, Heston is calibrated from a rolling variance proxy, which fits the option market poorly. `--validate` always uses this version, because past option prices are not available.
+* Without `--options`, Heston is calibrated from a rolling variance proxy, which fits the option market poorly. `--validate` always uses this version, because Yahoo has no past option prices.
 * The 3-sigma jump cut is a simple rule. Fat tails or volatility clusters can be counted as jumps.
 * The simulation assumes that historical return and volatility remain useful forward. In real markets they change.
 * No live feed, no Alpaca integration, no portfolio simulation, no transaction costs.

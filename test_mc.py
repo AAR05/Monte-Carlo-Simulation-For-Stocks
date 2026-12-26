@@ -6,6 +6,7 @@ from scipy.stats import kstest, norm
 import heston_options
 import mc_engine
 import MonCarReg as mc
+import option_history
 
 BASE = dict(s0=100.0, mu=0.05, years=1.0, n_paths=50_000, seed=7)
 JUMPS = dict(sigma=0.2, lambda_jumps=5.0, mu_jump=-0.03, sigma_jump=0.05)
@@ -165,3 +166,23 @@ def test_fit_recovers_heston_from_raw_quotes():
     fitted = heston_options.fit_heston(quotes)
     for name, value in TRUE_HESTON.items():
         assert fitted[name] == pytest.approx(value, rel=0.05), name
+
+
+def test_option_history_recovers_volatility_from_trades():
+    rows = []
+    for years in (0.1, 0.5):
+        for stock in (199.0, 201.0):  # the stock moves between trades
+            forward, discount = stock * np.exp(0.02 * years), np.exp(-0.04 * years)
+            for strike in np.arange(160.0, 241.0, 5.0):
+                call = discount * forward * float(heston_options.black_call(strike / forward, years, 0.3))
+                for side, price in (("call", call), ("put", call - discount * (forward - strike))):
+                    rows.append({"symbol": f"{years}{side}{strike}", "side": side, "strike": strike,
+                                 "years": years, "stock": stock, "price": price})
+    quotes = option_history.quotes_from_trades(pd.DataFrame(rows), 0.04)
+    assert len(quotes) > 20 and not quotes.duplicated(["years", "strike"]).any()
+    np.testing.assert_allclose(quotes["vol"], 0.3, atol=1e-6)
+
+
+def test_monthly_expiries_handle_good_friday():
+    listed = pd.DatetimeIndex(["2025-03-14", "2025-03-21", "2025-04-11", "2025-04-17", "2025-04-25"])
+    assert option_history.monthly_expiries(listed) == [pd.Timestamp("2025-03-21"), pd.Timestamp("2025-04-17")]
