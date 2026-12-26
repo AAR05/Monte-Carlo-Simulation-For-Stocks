@@ -1,6 +1,14 @@
 # Monte Carlo Simulation for Stocks
 
-A Python project that simulates possible future stock-price paths with Monte Carlo methods. It starts from a basic model and grows into a wider quantitative toolset: stochastic volatility, jump diffusion, regression on market factors, option pricing and backtesting.
+Simulates where a stock price could go, prices options on it, and checks its own forecasts against history. Python for data, statistics and charts; Rust for the simulation.
+
+**Since 2013, its 90% ranges for one-month forecasts caught the real price 90.2% of the time** (2,004 forecasts on 12 large US stocks, GBM with GARCH volatility). [Method and caveats](#does-the-forecast-hold-up)
+
+![Simulated AAPL prices over the next three months, with the 5th-95th percentile range, and the distribution of final prices](docs/forecast.png)
+
+*AAPL, three months ahead, 50,000 paths, run on 26 December 2026.*
+
+---
 
 ## Project Status
 
