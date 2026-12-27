@@ -3,7 +3,7 @@
 Prices are normalised: calls divided by discount factor and forward, strikes divided by forward.
 """
 from concurrent.futures import ThreadPoolExecutor
-from typing import Dict
+from typing import Dict, Tuple
 
 import numpy as np
 import pandas as pd
@@ -11,6 +11,7 @@ import yfinance as yf
 from scipy.optimize import least_squares
 from scipy.stats import norm
 
+NSE_INDICES = {"^NSEI": "NIFTY", "^NSEBANK": "BANKNIFTY"}
 NAMES = ("v0", "kappa", "theta", "sigma_v", "rho")
 NODES, WEIGHTS = np.polynomial.legendre.leggauss(256)
 U, WEIGHTS = 100.0 * (NODES + 1.0), 100.0 * WEIGHTS  # integrate over 0..200
@@ -59,7 +60,8 @@ def fetch_quotes(ticker: str, spot: float, quote_date: pd.Timestamp, risk_free_r
     source = yf.Ticker(ticker)
     expiries = [e for e in source.options if 20 <= (pd.Timestamp(e) - quote_date).days <= 550]
     if not expiries:
-        raise ValueError(f"No listed options found for {ticker}")
+        hint = "; for Indian stocks use --options with an NSE file, see the README" if ticker.endswith(".NS") else ""
+        raise ValueError(f"No listed options found for {ticker}{hint}")
 
     def load(expiry: str) -> pd.DataFrame:
         chain = source.option_chain(expiry)
@@ -70,6 +72,28 @@ def fetch_quotes(ticker: str, spot: float, quote_date: pd.Timestamp, risk_free_r
 
     with ThreadPoolExecutor(4) as pool:
         return prepare_quotes(list(pool.map(load, expiries)), spot, risk_free_rate)
+
+
+def read_nse_file(path: str, ticker: str, risk_free_rate: float) -> Tuple[pd.DataFrame, pd.Timestamp]:
+    """Quotes and trading day from an NSE "F&O UDiFF Common Bhavcopy Final" file, zipped or not."""
+    symbol = NSE_INDICES.get(ticker, ticker.removesuffix(".NS"))
+    table = pd.read_csv(path)
+    table = table[(table["TckrSymb"] == symbol) & table["OptnTp"].isin(["CE", "PE"])]
+    if table.empty:
+        raise ValueError(f"No {symbol} options in {path}")
+    day = pd.Timestamp(table["TradDt"].iloc[0])
+    # The file has closing prices but no bid and ask, so rarely traded contracts are dropped instead.
+    table = table[table["TtlNbOfTxsExctd"] >= 10]
+    chains = []
+    for expiry, rows in table.groupby("XpryDt"):
+        days = (pd.Timestamp(expiry) - day).days
+        prices = rows.pivot(index="StrkPric", columns="OptnTp", values="ClsPric").reindex(columns=["CE", "PE"])
+        if 20 <= days <= 550:
+            chains.append(pd.DataFrame({
+                "strike": prices.index, "years": days / 365.0,
+                "bid_call": prices["CE"].array, "ask_call": prices["CE"].array,
+                "bid_put": prices["PE"].array, "ask_put": prices["PE"].array}))
+    return prepare_quotes(chains, float(table["UndrlygPric"].iloc[0]) if chains else 0.0, risk_free_rate), day
 
 
 def prepare_quotes(chains: list, spot: float, risk_free_rate: float) -> pd.DataFrame:
@@ -91,7 +115,7 @@ def prepare_quotes(chains: list, spot: float, risk_free_rate: float) -> pd.DataF
         quotes = pd.DataFrame({"years": chain["years"], "strike": chain["strike"], "m": m, "call": price})
         result.append(quotes[m.between(0.7, 1.4)].dropna())
     if not result:
-        raise ValueError("No two-sided option quotes to work with")
+        raise ValueError("No usable option quotes to work with")
     quotes = pd.concat(result, ignore_index=True)
     quotes["vol"] = implied_vol(quotes["call"].to_numpy(), quotes["m"].to_numpy(), quotes["years"].to_numpy())
     return quotes

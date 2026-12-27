@@ -743,8 +743,9 @@ def main():
     parser.add_argument("--market", default="SPY", help="Market index used for beta, e.g. ^NSEI for Indian stocks")
     parser.add_argument("--equity-premium", type=float, default=0.045,
                         help="Assumed annual market return above the risk-free rate")
-    parser.add_argument("--options", action="store_true",
-                        help="Compare models with market option prices, and fit Heston to them")
+    parser.add_argument("--options", nargs="?", const="yahoo", metavar="NSE_FILE",
+                        help="Compare models with market option prices, and fit Heston to them; "
+                             "for Indian stocks, give a daily F&O file downloaded from NSE")
     parser.add_argument("--validate", action="store_true",
                         help="Test past forecasts at this horizon against real prices")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
@@ -819,6 +820,11 @@ def main():
     if args.risk_free is None:
         args.risk_free = float(fetch_stock_data("^IRX", "5d")["Close"].iloc[-1]) / 100
         logging.info(f"Risk-free rate: {args.risk_free:.2%} (13-week US Treasury bill)")
+    nse_file = args.options not in (None, "yahoo")
+    if nse_file:
+        quotes, day = heston_options.read_nse_file(args.options, args.ticker, args.risk_free)
+        data = data.loc[:day]  # start from the day of the option prices
+        logging.info(f"Using prices up to {data.index[-1]:%d %B %Y}, to match the NSE file")
     params = estimate_parameters(data, 252, args.risk_free, args.dividend)
     
     logging.info(f"S0: ${params['s0']:.2f} | Historical μ: {params['mu_hist']:.2%} | σ: {params['sigma_hist']:.2%} | Risk-neutral μ: {params['mu_rn']:.2%}")
@@ -827,7 +833,8 @@ def main():
     # paths with the equity premium added forecast the real-world price.
     steps = round(args.years * 252)
     if args.options:
-        quotes = heston_options.fetch_quotes(args.ticker, params["s0"], data.index[-1], args.risk_free)
+        if not nse_file:
+            quotes = heston_options.fetch_quotes(args.ticker, params["s0"], data.index[-1], args.risk_free)
         option_fit = compare_with_options(quotes, data, args.ticker)
     if args.options and model == "heston":
         fitted = option_fit

@@ -2,6 +2,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from scipy.stats import kstest, norm
+from streamlit.testing.v1 import AppTest
 
 import heston_options
 import mc_engine
@@ -186,3 +187,52 @@ def test_option_history_recovers_volatility_from_trades():
 def test_monthly_expiries_handle_good_friday():
     listed = pd.DatetimeIndex(["2025-03-14", "2025-03-21", "2025-04-11", "2025-04-17", "2025-04-25"])
     assert option_history.monthly_expiries(listed) == [pd.Timestamp("2025-03-21"), pd.Timestamp("2025-04-17")]
+
+
+def nse_file(path, symbol="RELIANCE", spot=1200.0):
+    rows = []
+    for expiry in ("2026-12-29", "2027-01-25", "2027-02-23"):
+        years = (pd.Timestamp(expiry) - pd.Timestamp("2026-12-24")).days / 365
+        forward, discount = spot * np.exp(0.06 * years), np.exp(-0.065 * years)
+        for strike in np.arange(900.0, 1561.0, 20.0):
+            call = discount * forward * float(heston_options.heston_call(
+                np.array([strike / forward]), years, **TRUE_HESTON)[0])
+            for side, price in (("CE", call), ("PE", call - discount * (forward - strike))):
+                rows.append((symbol, expiry, strike, side, price, 50))
+        rows.append((symbol, expiry, np.nan, np.nan, forward, 5000))  # the future
+        rows.append((symbol, expiry, 1190.0, "CE", 999.0, 2))  # too few trades to trust
+        rows.append(("OTHER", expiry, 1200.0, "CE", 1.0, 50))
+    table = pd.DataFrame(rows, columns=["TckrSymb", "XpryDt", "StrkPric", "OptnTp", "ClsPric", "TtlNbOfTxsExctd"])
+    table.assign(TradDt="2026-12-24", UndrlygPric=spot).to_csv(path, index=False)
+    return str(path)
+
+
+def test_nse_file_gives_model_volatilities(tmp_path):
+    quotes, day = heston_options.read_nse_file(nse_file(tmp_path / "day.csv.zip"), "RELIANCE.NS", 0.065)
+    assert day == pd.Timestamp("2026-12-24")
+    assert quotes["years"].nunique() == 2 and 1190.0 not in set(quotes["strike"])  # the 5-day expiry is too short
+    np.testing.assert_allclose(quotes["vol"], heston_options.heston_vols(quotes, TRUE_HESTON), atol=1e-3)
+    nifty, _ = heston_options.read_nse_file(nse_file(tmp_path / "index.csv", "NIFTY", 1200.0), "^NSEI", 0.065)
+    assert len(nifty) == len(quotes)
+    with pytest.raises(ValueError, match="No TCS options"):
+        heston_options.read_nse_file(str(tmp_path / "day.csv.zip"), "TCS.NS", 0.065)
+
+
+def test_web_page(monkeypatch):
+    prices = pd.DataFrame({"Close": 100 * np.exp(np.cumsum(np.random.default_rng(1).normal(0, 0.01, 600)))},
+                          index=pd.bdate_range("2024-01-01", periods=600))
+
+    def fetch(ticker, period="5y"):
+        if ticker == "NOPE":
+            raise ValueError("No data")
+        return prices.iloc[:100] if ticker == "NEW" else prices
+
+    monkeypatch.setattr(mc, "fetch_stock_data", fetch)
+    page = AppTest.from_file("app.py", default_timeout=60).run()
+    assert not page.exception and not page.error
+    last, low, middle, high = (float(metric.value.replace(",", "")) for metric in page.metric)
+    assert last == pytest.approx(prices["Close"].iloc[-1], abs=0.01) and low < middle < high
+    for ticker in ("NOPE", "NEW", "<b>", ""):
+        page.text_input[0].set_value(ticker)
+        page.button[0].click().run()
+        assert not page.exception and len(page.error) == 1 and not page.metric, ticker

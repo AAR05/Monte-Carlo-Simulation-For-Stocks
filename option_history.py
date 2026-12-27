@@ -46,7 +46,7 @@ def monthly_expiries(expiries: pd.DatetimeIndex) -> List[pd.Timestamp]:
     chosen = []
     for month in expiries.to_period("M").unique():
         friday = pd.date_range(month.start_time, periods=21, freq="D")
-        friday = friday[friday.dayofweek == 4][2]
+        friday = friday[friday.day_of_week == 4][2]
         chosen += [day for day in (friday, friday - pd.Timedelta(days=1)) if day in expiries][:1]
     return chosen
 

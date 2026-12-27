@@ -36,6 +36,7 @@ Simulates where a stock price could go, prices options on it, and checks its own
 | `src/lib.rs` | Rust engine: GBM, jumps, Heston and percentile bands. |
 | `mc_engine.py` | Builds the engine on first use and calls it through `ctypes`. |
 | `heston_options.py` | Option quotes, implied volatility, exact Heston prices and the fit to the market. |
+| `app.py` | The web page. Uses GBM with GARCH, the model behind the 90.2% result above. |
 | `option_history.py` | Tests option fits on later days, using past option trades from Alpaca. |
 | `test_mc.py` | Tests against closed-form results and NumPy. Run with `pytest`. |
 
@@ -44,7 +45,10 @@ Simulates where a stock price could go, prices options on it, and checks its own
 ## Quick Start
 
 ```bash
-pip install numpy pandas matplotlib yfinance scipy statsmodels
+pip install -r requirements.txt
+
+# Web page: type a ticker, see the forecast
+streamlit run app.py
 
 # Interactive: asks for ticker, model, chart, factors and horizon
 python MonCarReg.py
@@ -77,7 +81,7 @@ pip install jax        # JAX backend (--backend jax)
 | `--volatility` | `garch` | `garch` or `historical`, for the GBM model |
 | `--market` | `SPY` | Index used for beta, for example `^NSEI` for Indian stocks |
 | `--equity-premium` | `0.045` | Assumed annual market return above the risk-free rate |
-| `--options` | off | Compare models with market option prices; with `--model heston`, simulate with the fit to them |
+| `--options [NSE_FILE]` | off | Compare models with market option prices; with `--model heston`, simulate with the fit to them |
 | `--validate` | off | Test past forecasts at this horizon against real prices |
 | `--strike` | current price | Strike for the option estimate |
 | `--risk-free` | 13-week US T-bill yield | Annual risk-free rate. Set it yourself for non-US stocks. |
@@ -148,6 +152,19 @@ Typical (root-mean-square) gap in volatility points, closing quotes of 24 Decemb
 * Only the last row has seen option prices. Historical volatility and GARCH estimate how much the stock moves; option prices also include a premium for risk. A gap is not proof of a mispriced option.
 * Uses out-of-the-money quotes from 20 days to 18 months and ignores early exercise.
 * The simulator takes daily steps, so prices far from the current price at very short expiries differ slightly from the exact formula.
+
+### Indian stocks
+
+Yahoo has no Indian option prices, and NSE does not allow automated downloads, so download its daily file yourself:
+
+1. Open NSE's [All Reports: Derivatives](https://www.nseindia.com/all-reports-derivatives) page and download **F&O - UDiFF Common Bhavcopy Final (zip)**.
+2. Pass the file to `--options`. Use `^NSEI` for NIFTY and `^NSEBANK` for BANKNIFTY:
+
+```bash
+python MonCarReg.py --ticker RELIANCE.NS --market ^NSEI --risk-free 0.065 --model heston --years 0.25 --options BhavCopy_NSE_FO_0_0_0_20261224_F_0000.csv.zip
+```
+
+The file has closing prices rather than bid and ask, so only contracts with at least 10 trades that day are used. Single stocks usually have only two usable expiries, so their Heston fit is less certain than for NIFTY. Check NSE's terms before sharing its data or using it commercially.
 
 ### Does the fit last?
 
