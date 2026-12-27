@@ -1,0 +1,26 @@
+name: tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - run: pip install numpy pandas matplotlib yfinance scipy statsmodels pytest
+      # Built separately because the tests skip the Rust checks when the engine is missing.
+      - run: cargo build --release --locked
+      - run: python -m pytest -q test_mc.py
+        env:
+          MPLBACKEND: Agg
