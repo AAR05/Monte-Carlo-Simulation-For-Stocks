@@ -1,4 +1,6 @@
-# Monte Carlo Simulation for Stocks
+# Pathcast: Monte Carlo Simulation for Stocks
+
+[![tests](https://github.com/AAR05/pathcast/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/AAR05/pathcast/actions/workflows/tests.yml)
 
 Simulates where a stock price could go, prices options on it, and checks its own forecasts against history. Python for data, statistics and charts; Rust for the simulation.
 
